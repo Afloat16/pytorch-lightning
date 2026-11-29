@@ -1,0 +1,119 @@
+name: Validate reviewed Fabric AMP default inputs
+'on':
+  push:
+    branches:
+    - validation/fabric-amp-default-inputs-20261129
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  SOURCE_SHA: 5ce5ad979f9fa5d95b3fc59edce0717dd94af380
+  SOURCE_TREE: 9576472a178b48f7dbdc58929f1216323f970187
+jobs:
+  fabric-cpu:
+    name: CPU Python ${{ matrix.python }} / Torch ${{ matrix.torch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - python: '3.10'
+          torch: '2.6'
+          full: false
+        - python: '3.13'
+          torch: '2.13'
+          full: true
+    env:
+      PACKAGE_NAME: lightning
+      FREEZE_REQUIREMENTS: 'true'
+      UV_TORCH_BACKEND: cpu
+      UV_EXCLUDE_NEWER: 2 days
+      GLOO_SOCKET_IFNAME: eth0
+      OMP_NUM_THREADS: '1'
+      TORCH_MINOR: ${{ matrix.torch }}
+    steps:
+    - &id001
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+    - &id002
+      name: Select and verify exact source
+      run: |
+        mkdir -p "$RUNNER_TEMP/amp-validation"
+        cp .github/scripts/validate_amp_float64_control.py "$RUNNER_TEMP/amp-validation/control.py"
+        git fetch --depth=1 origin "$SOURCE_SHA"
+        git checkout --detach "$SOURCE_SHA"
+        test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+        test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+        git diff --exit-code
+        git diff --cached --exit-code
+        printf 'Validated source: %s tree %s\n' "$SOURCE_SHA" "$SOURCE_TREE"
+    - name: Set up test Python
+      uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+      with:
+        python-version: ${{ matrix.python }}
+        activate-environment: true
+        enable-cache: true
+    - name: Install canonical editable package and CPU test dependencies
+      timeout-minutes: 20
+      run: |
+        uv pip install -e ".[fabric-test,fabric-strategies]" "torch==$TORCH_MINOR.*" "setuptools<80.10.3"
+        # The package setup distributes version metadata; restore the exact reviewed tree before execution.
+        git diff --stat
+        git restore --source="$SOURCE_SHA" --worktree --staged -- .
+        python - <<'PY'
+        import os
+        from pathlib import Path
+        import torch
+        import lightning.fabric.plugins.precision.amp as amp
+        assert torch.__version__.split('+')[0].startswith(os.environ['TORCH_MINOR'] + '.'), torch.__version__
+        assert torch.version.cuda is None, torch.version.cuda
+        assert Path(amp.__file__).resolve() == Path('src/lightning/fabric/plugins/precision/amp.py').resolve(), amp.__file__
+        print('Python/Torch and imported canonical source verified:', torch.__version__, amp.__file__)
+        PY
+        uv pip list
+        git diff --exit-code
+    - name: Precision and wrapper regression suites
+      timeout-minutes: 15
+      run: |
+        python -m pytest -v --timeout=60 --durations=20 --random-order-seed="$GITHUB_RUN_ID" \
+          tests/tests_fabric/plugins/precision tests/tests_fabric/test_wrappers.py
+    - name: Previous identity-conversion control and restored regression
+      if: matrix.full
+      timeout-minutes: 5
+      run: python "$RUNNER_TEMP/amp-validation/control.py"
+    - name: Fabric warnings entry point
+      if: matrix.full
+      working-directory: tests/tests_fabric
+      run: python utilities/test_warnings.py
+    - name: Full Fabric CPU suite
+      if: matrix.full
+      timeout-minutes: 20
+      working-directory: tests/tests_fabric
+      run: python -m pytest -v --timeout=60 --durations=50 --random-order-seed="$GITHUB_RUN_ID"
+    - &id003
+      name: Verify source remains unchanged
+      run: |
+        test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+        test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+        git diff --exit-code
+        git diff --cached --exit-code
+  pre-commit:
+    name: Required pre-commit all files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - *id001
+    - *id002
+    - name: Set up Python 3.12 for repository hooks
+      uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+      with:
+        python-version: '3.12'
+        activate-environment: true
+        enable-cache: true
+    - name: Run every required hook
+      run: |
+        uv pip install pre-commit
+        pre-commit run --all-files --show-diff-on-failure
+    - *id003
